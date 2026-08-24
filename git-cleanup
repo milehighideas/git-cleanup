@@ -7,10 +7,12 @@
 #   2. A branch is only deleted if git agrees it is merged into main — `git
 #      branch -d` (never -D) enforces that a second time for local branches.
 #   3. A worktree with uncommitted work is reported and skipped unless --discard.
-#   4. Only worktrees under .claude/worktrees/ are removed, plus stale
-#      registrations whose directory is already gone.
+#   4. Only worktrees in a project-scoped location are removed (see
+#      is_project_scoped), plus stale registrations whose directory is gone.
+#   5. A worktree whose HEAD is not already contained in main is reported and
+#      skipped unless --discard, so a checkout holding unlanded work survives.
 #
-# Usage:  cleanup-worktrees-and-branches.sh [--dry-run] [--discard]
+# Usage:  git-cleanup [--dry-run] [--discard]
 #
 # --discard throws away uncommitted changes in a worktree. Only pass it once you
 # have looked at what those changes are. In this repo two kinds of worthless
@@ -37,6 +39,18 @@ done
 
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
+
+# Claude Code names its per-project directories after the repo path with every
+# slash turned into a dash, so this reconstructs the slug for THIS repo.
+SLUG=${ROOT//\//-}
+
+# Refs that count as "this work has landed". Both are consulted because either
+# can be stale in the normal course of work: local main lags until you pull,
+# origin/main lags until you fetch. Immediately after a merge the two disagree,
+# which is exactly when you would reach for this script.
+MERGE_REFS=()
+git rev-parse --verify --quiet main       >/dev/null 2>&1 && MERGE_REFS+=("main")
+git rev-parse --verify --quiet origin/main >/dev/null 2>&1 && MERGE_REFS+=("origin/main")
 
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 # Branches that must survive regardless of merge state.
@@ -65,7 +79,50 @@ is_protected() {
   return 1
 }
 
+# The worktree layouts this repo actually uses. `git worktree list` only ever
+# reports worktrees belonging to THIS repo, so this is not a repo-identity check
+# -- it is a second guard against blowing away a checkout someone still wants.
+is_project_scoped() {
+  local wt=$1
+  # Agent worktrees created by Claude Code's EnterWorktree.
+  [[ "$wt" == "$ROOT/.claude/worktrees/"* ]] && return 0
+  # Sibling convention: <repo>-worktrees/<name>, alongside the checkout.
+  [[ "$wt" == "${ROOT}-worktrees/"* ]] && return 0
+  # Claude Code session scratchpad: .../claude-<uid>/<project-slug>/<session>/scratchpad/...
+  [[ "$wt" == */claude-*/"$SLUG"/*/scratchpad/* ]] && return 0
+  return 1
+}
+
+# True when the worktree's HEAD is already contained in main. Works for a branch
+# and a detached HEAD alike, since it tests the commit rather than the ref.
+#
+# Conservative by construction: a squash-merged branch is not an ancestor of
+# main, so it reads as unmerged and its worktree survives. That is the right
+# direction to be wrong in for a check standing in front of `rm -rf`.
+is_merged() {
+  local wt=$1 sha ref
+  sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || return 1
+  for ref in "${MERGE_REFS[@]}"; do
+    git merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# What to call a worktree's HEAD in a message.
+head_label() {
+  local wt=$1 branch
+  branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+  if [[ "$branch" == "HEAD" ]]; then
+    echo "detached at $(git -C "$wt" rev-parse --short HEAD 2>/dev/null)"
+  else
+    echo "$branch"
+  fi
+}
+
 $DRY_RUN && warn "Dry run — nothing will be deleted"
+if [[ ${#MERGE_REFS[@]} -eq 0 ]]; then
+  warn "No main or origin/main — every worktree will read as unmerged"
+fi
 say "Repository:      $ROOT"
 say "Current branch:  $CURRENT_BRANCH (protected)"
 
@@ -87,12 +144,23 @@ for wt in "${WORKTREE_PATHS[@]}"; do
     continue
   fi
 
-  # Only ever touch worktrees we created under .claude/worktrees/.
-  if [[ "$wt" != "$ROOT/.claude/worktrees/"* ]]; then
-    warn "$rel — outside .claude/worktrees, leaving alone"
+  if ! is_project_scoped "$wt"; then
+    warn "$rel — outside project scope, leaving alone"
     skipped=$((skipped + 1))
     continue
   fi
+
+  # Merged before dirty: an unmerged worktree is the more important thing to
+  # say, and it is the one whose removal actually costs you something. Removing
+  # it strands the branch -- `git branch -d` in section 2 will refuse it, so the
+  # checkout goes and the commits stay, reachable only by name.
+  merged=false; is_merged "$wt" && merged=true
+  if ! $merged && ! $DISCARD; then
+    err "$rel — $(head_label "$wt") not merged into main, SKIPPING (--discard to remove anyway)"
+    skipped=$((skipped + 1))
+    continue
+  fi
+  $merged || warn "$rel — removing unmerged $(head_label "$wt")"
 
   dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   if [[ "$dirty" != "0" ]] && ! $DISCARD; then
