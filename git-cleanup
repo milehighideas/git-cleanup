@@ -315,6 +315,24 @@ dirt_is_landed() {
   return 0
 }
 
+# Branches held by a worktree this run is NOT removing, mapped to the worktree
+# holding them.
+#
+# git refuses to delete a branch that is checked out anywhere, so a worktree the
+# earlier pass decided to keep silently pins its branch. Reporting those as
+# deletable made --dry-run wrong in the one direction that matters: it promised
+# deletions that the real run could never perform, and on a repo where every
+# stale branch happened to be pinned the preview claimed three and delivered
+# none. Recorded during the worktree pass rather than read back afterwards,
+# because under --dry-run nothing has actually been removed yet.
+declare -A PINNED_BY
+pin_branch() {
+  local wt=$1 br
+  br=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
+  [[ -n "$br" && "$br" != "HEAD" ]] && PINNED_BY[$br]=$(basename "$wt")
+  return 0
+}
+
 # What to call a worktree's HEAD in a message.
 head_label() {
   local wt=$1 branch
@@ -358,6 +376,7 @@ for wt in "${WORKTREE_PATHS[@]}"; do
 
   if ! is_project_scoped "$wt"; then
     warn "$rel — outside project scope, leaving alone"
+    pin_branch "$wt"
     skipped=$((skipped + 1))
     continue
   fi
@@ -369,6 +388,7 @@ for wt in "${WORKTREE_PATHS[@]}"; do
   merged=false; is_merged "$wt" && merged=true
   if ! $merged && ! discard_forced "$wt"; then
     err "$rel — $(head_label "$wt") not merged into $MAIN_BRANCH, SKIPPING (--discard=$(basename "$wt") to remove anyway)"
+    pin_branch "$wt"
     skipped=$((skipped + 1))
     continue
   fi
@@ -382,6 +402,7 @@ for wt in "${WORKTREE_PATHS[@]}"; do
       warn "$rel — $dirty change(s) already landed ($DIRT_REPORT), discarding"
     else
       err "$rel — $dirty uncommitted change(s), SKIPPING (--discard=$(basename "$wt") to throw away)"
+      pin_branch "$wt"
       skipped=$((skipped + 1))
       continue
     fi
@@ -426,6 +447,7 @@ else
 fi
 
 deleted=0
+pinned=0
 CLAIMED=()
 for branch in "${LOCAL_MERGED[@]}"; do
   if is_protected "$branch"; then
@@ -434,6 +456,11 @@ for branch in "${LOCAL_MERGED[@]}"; do
     continue
   fi
   CLAIMED+=("$branch")
+  if [[ -n "${PINNED_BY[$branch]:-}" ]]; then
+    warn "$branch — checked out in ${PINNED_BY[$branch]}, cannot delete"
+    pinned=$((pinned + 1))
+    continue
+  fi
   # -d (not -D): git refuses if it is not genuinely merged. A branch still
   # attached to a worktree also refuses — report and carry on rather than
   # aborting the sweep partway through.
@@ -443,19 +470,27 @@ for branch in "${LOCAL_MERGED[@]}"; do
     warn "$branch — could not delete, left in place"
   fi
 done
-ok "local branches deleted: $deleted"
+pin_note=""; (( pinned > 0 )) && pin_note=", $pinned pinned by a worktree"
+ok "local branches deleted: $deleted$pin_note"
 
 # ── 2b. Local branches squash- or rebase-merged into the main branch ──────────
 if $DETECT_SQUASH_MERGES; then
   head_ "Local branches squash-merged into $MAIN_BRANCH"
 
   squashed=0
+  squash_pinned=0
   mapfile -t ALL_LOCAL < <(git branch --format='%(refname:short)')
   for branch in "${ALL_LOCAL[@]}"; do
     is_protected "$branch" && continue
     # Already handled by the reachability pass above.
     printf '%s\n' "${CLAIMED[@]+"${CLAIMED[@]}"}" | grep -qxF "$branch" && continue
     all_commits_landed "$branch" || continue
+
+    if [[ -n "${PINNED_BY[$branch]:-}" ]]; then
+      warn "$branch — checked out in ${PINNED_BY[$branch]}, cannot delete"
+      squash_pinned=$((squash_pinned + 1))
+      continue
+    fi
 
     twin=$(squash_twin "$(git rev-parse "$branch")")
     if [[ -n "$twin" ]]; then
@@ -471,7 +506,8 @@ if $DETECT_SQUASH_MERGES; then
       warn "$branch — could not delete, left in place"
     fi
   done
-  ok "squash-merged branches deleted: $squashed"
+  pin_note=""; (( squash_pinned > 0 )) && pin_note=", $squash_pinned pinned by a worktree"
+  ok "squash-merged branches deleted: $squashed$pin_note"
 fi
 
 # ── 3. Remote branches merged into the remote main branch ─────────────────────

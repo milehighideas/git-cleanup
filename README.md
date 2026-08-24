@@ -153,10 +153,21 @@ leave them alone until you add the pattern.
 
 ## Known limitations
 
-**Dry-run counts are optimistic.** Under `--dry-run` nothing actually executes,
-so a deletion that would fail is still counted as a success. The most common
-case is a branch still checked out in a worktree, which git refuses to delete. A
-real run reports it as `could not delete, left in place` and carries on.
+**Dry-run counts can still be optimistic.** Nothing executes under `--dry-run`,
+so a deletion that would fail for a reason git only discovers at the time is
+still counted as a success. A rejected `push --delete` is the realistic case.
+
+The one failure this used to get wrong is now handled: a branch checked out in a
+worktree cannot be deleted, and a worktree the earlier pass decided to keep
+pins its branch silently. That is reported rather than promised.
+
+```bash
+⚠ feat/blog — checked out in competitor-firearmdistributors, cannot delete
+✓ local branches deleted: 0, 3 pinned by a worktree
+```
+
+The pin follows the decision rather than the current state, so discarding the
+worktree in the same run releases the branch and it is deleted normally.
 
 **Remote deletions are real.** Section 3 runs `git push --delete`. It only
 touches branches merged into the remote main branch, and it skips protected
