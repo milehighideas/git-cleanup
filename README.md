@@ -110,8 +110,15 @@ impossible: a revert and reapply, or the same one-line fix landed twice.
 
 Set `DETECT_SQUASH_MERGES=false` to turn it off and keep the stricter rule.
 
-The same check applies to worktrees, so a worktree sitting on a squash-merged
-branch is cleaned up too rather than being stranded.
+The same check applies to worktrees and to remote branches, so a worktree
+sitting on a squash-merged branch is cleaned up rather than stranded, and the
+remote half of the sweep works at all.
+
+That last part is not a nicety. Where pull requests are squashed on merge,
+reachability matches almost nothing on the remote: measured on the repository
+this was built against, **0 of 23** remote branches were reachable from the
+remote main branch while **20** were squash-merged. Without this check the
+remote pass runs, reports zero, and looks like it worked.
 
 ## Configuration
 
