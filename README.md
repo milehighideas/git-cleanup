@@ -37,8 +37,9 @@ read the exact commands before any of them execute.
 ## What it will not touch
 
 1. The main branch, and the branch you have checked out.
-2. Any branch git does not agree is merged. Local deletions use `git branch -d`,
-   never `-D`, so git enforces this a second time.
+2. Any branch whose work has not landed. Reachable branches are removed with the
+   safe delete, so git confirms the decision a second time. Squash-merged
+   branches are the exception, covered below.
 3. A worktree with uncommitted changes, unless you pass `--discard`.
 4. A worktree outside the configured locations. See below.
 5. A worktree whose HEAD is not already contained in the main branch, unless you
@@ -53,6 +54,36 @@ Both the local main branch and its remote-tracking ref count as "merged". Either
 one can be stale, since the local branch lags until you pull and the remote ref
 lags until you fetch. Checking only one of them means the tool stops working
 right after a merge, which is exactly when you want it.
+
+## Squash-merged branches
+
+If you merge pull requests with squash, the commits get rewritten and the branch
+tip stops being an ancestor of the main branch. `git branch --merged` then
+reports the branch as unmerged forever, and it accumulates. This is the single
+biggest source of stale branches on a GitHub-style workflow, so git-cleanup
+handles it by default.
+
+Detection compares patch content rather than reachability: a branch qualifies
+only when every commit on it already exists in the main branch as an equivalent
+patch. The report names the commit it became, so you can see the reasoning
+before anything happens:
+
+```text
+▸ fix/vercelignore-pwa-test-route — landed as 5bb369211 fix(deploy): stop
+  excluding the pwa/test route from the Vercel build (#396)
+```
+
+This costs a real guarantee, and you should know that before trusting it. The
+safe delete refuses these branches, so removal uses the force flag, which means
+git is no longer independently confirming the decision. The patch-content check
+is what replaces it. The residual risk is a patch-id collision, two genuinely
+different commits with byte-identical diffs, which is uncommon but not
+impossible: a revert and reapply, or the same one-line fix landed twice.
+
+Set `DETECT_SQUASH_MERGES=false` to turn it off and keep the stricter rule.
+
+The same check applies to worktrees, so a worktree sitting on a squash-merged
+branch is cleaned up too rather than being stranded.
 
 ## Configuration
 
@@ -84,13 +115,6 @@ worktrees live somewhere else, git-cleanup will report them as out of scope and
 leave them alone until you add the pattern.
 
 ## Known limitations
-
-**Squash merges read as unmerged.** The check is whether the worktree's HEAD is
-an ancestor of the main branch. A squash merge rewrites the commits, so a
-squash-merged branch fails that test and its worktree survives. You will have to
-delete those by hand. This is the same blind spot `git branch --merged` has, and
-it errs toward keeping things, which is the right direction for a tool that runs
-`rm -rf`.
 
 **Dry-run counts are optimistic.** Under `--dry-run` nothing actually executes,
 so a deletion that would fail is still counted as a success. The most common

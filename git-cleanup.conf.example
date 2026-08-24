@@ -66,3 +66,24 @@
 #
 # Turn worktree cleanup off entirely and use git-cleanup only for branches:
 #   WORKTREE_PATTERNS=()
+
+
+# ── Squash- and rebase-merged branches ────────────────────────────────────────
+
+# A squash or rebase merge rewrites the commits, so the branch tip is not an
+# ancestor of the main branch and reachability never sees the work as landed.
+# Those branches accumulate forever. With this on, a branch is also eligible
+# when every one of its commits already exists in the main branch as an
+# equivalent patch.
+#
+# The cost is real. Deleting such a branch needs the force flag, because the
+# safe delete refuses it, and that drops git's own independent confirmation.
+# The patch-content check is what stands in for it. Set false if you would
+# rather keep the stricter rule and clear squash-merged branches by hand.
+#DETECT_SQUASH_MERGES=true
+
+# How far back to read the main branch when locating which commit a squashed
+# branch became. Affects only the detail printed in the report, never the
+# decision to delete. The scan is lazy and streamed, so it costs nothing in a
+# repo with no squash-merged branches and well under a second otherwise.
+#SQUASH_SCAN_LIMIT=300

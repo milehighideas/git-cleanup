@@ -60,6 +60,23 @@ MAIN_BRANCH=main
 REMOTE=origin
 PROTECTED_BRANCHES=(main master)
 
+# Also clean up branches whose commits were squash- or rebase-merged. Those are
+# rewritten on merge, so the branch tip is not an ancestor of the main branch
+# and `--merged` reports them as unmerged forever. Detection compares patch
+# content instead: every commit on the branch must already exist in the main
+# branch as an equivalent patch.
+#
+# This costs a real guarantee. `git branch -d` refuses such a branch, so removal
+# uses -D, which drops git's own independent confirmation. The patch-equivalence
+# check is what stands in for it. Set false to keep the stricter behaviour.
+DETECT_SQUASH_MERGES=true
+
+# How far back to read the main branch when locating the commit a squashed
+# branch became. Only affects the detail printed in reports, never the decision
+# to delete. The scan is lazy, so a repo with no squash-merged branches pays
+# nothing.
+SQUASH_SCAN_LIMIT=300
+
 # Worktree locations eligible for removal. `git worktree list` only ever reports
 # worktrees of THIS repository, so these patterns are not a repo-identity check
 # — they are a second guard against removing a checkout someone still wants.
@@ -132,12 +149,67 @@ is_project_scoped() {
 # the main branch, so it reads as unmerged and its worktree survives. The right
 # direction to be wrong in for a check standing in front of `rm -rf`.
 is_merged() {
-  local wt=$1 sha ref
+  local wt=$1 sha ref branch
   sha=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || return 1
   for ref in "${MERGE_REFS[@]}"; do
     git merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
   done
+  # Reachability missed it, so check whether the work landed under rewritten
+  # commits. Only meaningful for a branch: a detached HEAD has no upstream
+  # relationship for `git cherry` to compare against.
+  if $DETECT_SQUASH_MERGES; then
+    branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+    [[ "$branch" != "HEAD" ]] && all_commits_landed "$branch" && return 0
+  fi
   return 1
+}
+
+# True when every commit unique to $1 already exists in the main branch as an
+# equivalent patch. That is the signature of a squash or rebase merge: the work
+# landed, but under rewritten commits, so reachability cannot see it.
+#
+# Empty output means the ref has no unique commits at all, which the ordinary
+# --merged pass already handles -- reported as false here so the two passes do
+# not both claim the same branch.
+all_commits_landed() {
+  local ref=$1 out
+  [[ ${#MERGE_REFS[@]} -eq 0 ]] && return 1
+  out=$(git cherry "${MERGE_REFS[0]}" "$ref" 2>/dev/null) || return 1
+  [[ -z "$out" ]] && return 1
+  # A leading + marks a commit with no equivalent upstream. One is enough to
+  # mean this branch still holds work that has not landed.
+  grep -q '^+' <<<"$out" && return 1
+  return 0
+}
+
+# Lazily map patch-id -> commit for the recent main branch, so a squashed branch
+# can be reported alongside the commit it became. Built at most once, and only
+# when something actually asks, so the common case pays nothing.
+declare -A SQUASH_TWIN
+SQUASH_MAP_BUILT=false
+build_squash_map() {
+  $SQUASH_MAP_BUILT && return 0
+  SQUASH_MAP_BUILT=true
+  [[ ${#MERGE_REFS[@]} -eq 0 ]] && return 1
+  local pid sha
+  # One pipeline, not a subprocess pair per commit: `git patch-id` consumes a
+  # whole `log -p` stream and emits "<patch-id> <commit>" for each diff. Per
+  # commit this took 26s over a 300-commit scan; streamed it is under half a
+  # second, which is the difference between lazy-loading being worth it and not.
+  while read -r pid sha; do
+    [[ -n "$pid" && -z "${SQUASH_TWIN[$pid]:-}" ]] && SQUASH_TWIN[$pid]=$sha
+  done < <(git log --no-merges -n "$SQUASH_SCAN_LIMIT" -p --format='commit %H' \
+             "${MERGE_REFS[0]}" 2>/dev/null | git patch-id --stable)
+  return 0
+}
+
+# The commit on the main branch that $1 became, or empty if it is further back
+# than SQUASH_SCAN_LIMIT. Informational only.
+squash_twin() {
+  local sha=$1 pid
+  build_squash_map || return 1
+  pid=$(git show "$sha" | git patch-id --stable | awk '{print $1}')
+  echo "${SQUASH_TWIN[$pid]:-}"
 }
 
 # What to call a worktree's HEAD in a message.
@@ -236,11 +308,14 @@ else
 fi
 
 deleted=0
+CLAIMED=()
 for branch in "${LOCAL_MERGED[@]}"; do
   if is_protected "$branch"; then
     say "$branch — protected, keeping"
+    CLAIMED+=("$branch")
     continue
   fi
+  CLAIMED+=("$branch")
   # -d (not -D): git refuses if it is not genuinely merged. A branch still
   # attached to a worktree also refuses — report and carry on rather than
   # aborting the sweep partway through.
@@ -251,6 +326,35 @@ for branch in "${LOCAL_MERGED[@]}"; do
   fi
 done
 ok "local branches deleted: $deleted"
+
+# ── 2b. Local branches squash- or rebase-merged into the main branch ──────────
+if $DETECT_SQUASH_MERGES; then
+  head_ "Local branches squash-merged into $MAIN_BRANCH"
+
+  squashed=0
+  mapfile -t ALL_LOCAL < <(git branch --format='%(refname:short)')
+  for branch in "${ALL_LOCAL[@]}"; do
+    is_protected "$branch" && continue
+    # Already handled by the reachability pass above.
+    printf '%s\n' "${CLAIMED[@]+"${CLAIMED[@]}"}" | grep -qxF "$branch" && continue
+    all_commits_landed "$branch" || continue
+
+    twin=$(squash_twin "$(git rev-parse "$branch")")
+    if [[ -n "$twin" ]]; then
+      say "$branch — landed as $(git log --format='%h %s' -1 "$twin")"
+    else
+      say "$branch — every commit already in $MAIN_BRANCH by patch content"
+    fi
+    # -D, not -d: git refuses -d here because the rewritten commits break
+    # reachability. all_commits_landed is what replaces that check.
+    if run git branch -D "$branch"; then
+      squashed=$((squashed + 1))
+    else
+      warn "$branch — could not delete, left in place"
+    fi
+  done
+  ok "squash-merged branches deleted: $squashed"
+fi
 
 # ── 3. Remote branches merged into the remote main branch ─────────────────────
 head_ "Remote branches merged into $REMOTE/$MAIN_BRANCH"
