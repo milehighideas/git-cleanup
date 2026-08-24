@@ -14,13 +14,23 @@
 #      reported and skipped unless --discard, so a checkout holding work that
 #      has not landed anywhere survives.
 #
-# Usage:  git-cleanup [--dry-run] [--discard]
+# Usage:  git-cleanup [--dry-run] [--discard[=<worktree>,...]] [--discard-landed]
 #
-# --discard throws away uncommitted changes in a worktree AND removes worktrees
-# whose branch has not landed. Only pass it once you have looked at what those
-# changes are: formatters and code generators leave churn that is safe to drop
-# (reformatted files, regenerated artifacts), but real edits should be committed
-# before running this.
+# --dry-run          print every action as `would run: ...`, change nothing
+# --discard          throw away uncommitted changes in EVERY dirty worktree, and
+#                    remove worktrees whose branch has not landed
+# --discard=<name>   the same, but only for the named worktrees. Takes a
+#                    directory name or a full path, comma-separated for several.
+#                    Use this rather than a bare --discard when one worktree
+#                    holds junk and another holds work you care about.
+# --discard-landed   discard a dirty worktree only when nothing would be lost:
+#                    every changed file is byte-identical upstream, and anything
+#                    absent upstream matches EPHEMERAL_PATHS. Never overrides the
+#                    unmerged check.
+#
+# A bare --discard is the blunt one. Look at what is actually dirty before
+# reaching for it: formatters and code generators leave churn that is safe to
+# drop, but a worktree can just as easily hold a day of uncommitted work.
 #
 # Worktrees are removed by deleting the directory and letting `git worktree
 # prune` drop the registration, which is the mechanism git provides for a
@@ -34,11 +44,22 @@
 set -euo pipefail
 
 DRY_RUN=false
-DISCARD=false
+DISCARD=false          # --discard with no value: every dirty worktree
+DISCARD_LANDED=false   # --discard-landed: only dirt that already exists upstream
+DISCARD_NAMES=()       # --discard=<name>[,<name>]: only these worktrees
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
     --discard) DISCARD=true ;;
+    --discard=*)
+      IFS=',' read -r -a _names <<< "${arg#--discard=}"
+      DISCARD_NAMES+=("${_names[@]}")
+      ;;
+    --discard-landed) DISCARD_LANDED=true ;;
+    -h|--help)
+      sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
     *) echo "unknown option: $arg" >&2; exit 64 ;;
   esac
 done
@@ -70,6 +91,21 @@ PROTECTED_BRANCHES=(main master)
 # uses -D, which drops git's own independent confirmation. The patch-equivalence
 # check is what stands in for it. Set false to keep the stricter behaviour.
 DETECT_SQUASH_MERGES=true
+
+# Paths that --discard-landed may drop even though they do not exist upstream.
+#
+# Changelog fragments are the motivating case: tools of that shape delete the
+# fragment when a release folds it into CHANGELOG.md, so a stale fragment left
+# in a worktree is genuinely spent rather than unlanded work. Without an
+# allowance for these, one leftover fragment pins an otherwise redundant
+# worktree forever.
+#
+# Only consulted by --discard-landed, and every path it covers is named in the
+# report, so the allowance is never silent.
+EPHEMERAL_PATHS=(
+  ".changelog/*"   "*/.changelog/*"
+  ".changeset/*"   "*/.changeset/*"
+)
 
 # How far back to read the main branch when locating the commit a squashed
 # branch became. Only affects the detail printed in reports, never the decision
@@ -212,6 +248,73 @@ squash_twin() {
   echo "${SQUASH_TWIN[$pid]:-}"
 }
 
+# True when the caller explicitly asked for THIS worktree to be thrown away,
+# either globally with a bare --discard or by name with --discard=<name>. A
+# name matches the worktree's directory name or its full path.
+#
+# This is the only thing that overrides the unmerged check, because it is the
+# only signal that carries an actual decision about this specific checkout.
+discard_forced() {
+  local wt=$1 name
+  $DISCARD && return 0
+  for name in ${DISCARD_NAMES[@]+"${DISCARD_NAMES[@]}"}; do
+    [[ "$(basename "$wt")" == "$name" || "$wt" == "$name" ]] && return 0
+  done
+  return 1
+}
+
+# True when nothing in the worktree's dirt would be lost: every changed file is
+# byte-identical to the upstream copy, and anything absent upstream is covered
+# by EPHEMERAL_PATHS.
+#
+# Populates DIRT_REPORT with a per-worktree summary so the report can show why.
+# Deliberately strict -- a deletion, a genuine modification, or one unrecognised
+# new file is enough to keep the whole worktree.
+DIRT_REPORT=""
+dirt_is_landed() {
+  local wt=$1 line code path cur up pat matched same=0 ephem=0
+  DIRT_REPORT=""
+  [[ ${#MERGE_REFS[@]} -eq 0 ]] && return 1
+
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    code=${line:0:2}
+    path=${line:3}
+    path=${path##* -> }          # renames report "old -> new"
+    path=${path#\"}; path=${path%\"}
+
+    # A removal has no content to compare, so it can never be established as
+    # already present upstream.
+    [[ "$code" == *D* ]] && return 1
+    [[ -f "$wt/$path" ]] || return 1
+
+    cur=$(git -C "$wt" hash-object -- "$wt/$path" 2>/dev/null) || return 1
+    # --verify --quiet is load-bearing: a bare rev-parse echoes an unresolvable
+    # spec straight back as a literal string instead of failing, so an absent
+    # path looked like a present-but-different one and kept every worktree.
+    up=$(git rev-parse --verify --quiet "${MERGE_REFS[0]}:$path" 2>/dev/null || true)
+
+    if [[ -n "$up" && "$cur" == "$up" ]]; then
+      same=$((same + 1))
+      continue
+    fi
+    # Differs from a file that exists upstream: real work, keep the worktree.
+    [[ -n "$up" ]] && return 1
+
+    matched=false
+    for pat in ${EPHEMERAL_PATHS[@]+"${EPHEMERAL_PATHS[@]}"}; do
+      # shellcheck disable=SC2053  # deliberate glob match
+      [[ "$path" == $pat ]] && { matched=true; break; }
+    done
+    $matched || return 1
+    ephem=$((ephem + 1))
+    DIRT_REPORT="${DIRT_REPORT:+$DIRT_REPORT, }$path"
+  done < <(git -C "$wt" status --porcelain 2>/dev/null)
+
+  DIRT_REPORT="$same identical to $MAIN_BRANCH${DIRT_REPORT:+, $ephem ephemeral: $DIRT_REPORT}"
+  return 0
+}
+
 # What to call a worktree's HEAD in a message.
 head_label() {
   local wt=$1 branch
@@ -264,20 +367,27 @@ for wt in "${WORKTREE_PATHS[@]}"; do
   # it strands the branch -- `git branch -d` in section 2 will refuse it, so the
   # checkout goes and the commits stay, reachable only by name.
   merged=false; is_merged "$wt" && merged=true
-  if ! $merged && ! $DISCARD; then
-    err "$rel — $(head_label "$wt") not merged into $MAIN_BRANCH, SKIPPING (--discard to remove anyway)"
+  if ! $merged && ! discard_forced "$wt"; then
+    err "$rel — $(head_label "$wt") not merged into $MAIN_BRANCH, SKIPPING (--discard=$(basename "$wt") to remove anyway)"
     skipped=$((skipped + 1))
     continue
   fi
   $merged || warn "$rel — removing unmerged $(head_label "$wt")"
 
   dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-  if [[ "$dirty" != "0" ]] && ! $DISCARD; then
-    err "$rel — $dirty uncommitted change(s), SKIPPING (--discard to throw away)"
-    skipped=$((skipped + 1))
-    continue
+  if [[ "$dirty" != "0" ]] && ! discard_forced "$wt"; then
+    # --discard-landed relaxes only this gate, never the unmerged one: its whole
+    # premise is that the work already exists upstream.
+    if $DISCARD_LANDED && dirt_is_landed "$wt"; then
+      warn "$rel — $dirty change(s) already landed ($DIRT_REPORT), discarding"
+    else
+      err "$rel — $dirty uncommitted change(s), SKIPPING (--discard=$(basename "$wt") to throw away)"
+      skipped=$((skipped + 1))
+      continue
+    fi
+  else
+    [[ "$dirty" != "0" ]] && warn "$rel — discarding $dirty uncommitted change(s)"
   fi
-  [[ "$dirty" != "0" ]] && warn "$rel — discarding $dirty uncommitted change(s)"
 
   say "removing $rel"
   if [[ "$dirty" == "0" ]]; then
@@ -287,6 +397,14 @@ for wt in "${WORKTREE_PATHS[@]}"; do
     run rm -rf "$wt"
   fi
   removed=$((removed + 1))
+done
+
+for name in ${DISCARD_NAMES[@]+"${DISCARD_NAMES[@]}"}; do
+  matched=false
+  for wt in "${WORKTREE_PATHS[@]}"; do
+    [[ "$(basename "$wt")" == "$name" || "$wt" == "$name" ]] && { matched=true; break; }
+  done
+  $matched || warn "--discard=$name matched no worktree"
 done
 
 say "pruning stale worktree registrations"

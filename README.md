@@ -26,10 +26,38 @@ whichever bash comes first on your `PATH`.
 ## Usage
 
 ```bash
-git-cleanup --dry-run    # print what would happen, change nothing
-git-cleanup              # do it
-git-cleanup --discard    # also remove dirty and unmerged worktrees
+git-cleanup --dry-run         # print what would happen, change nothing
+git-cleanup                   # do it
+git-cleanup --discard-landed  # also drop dirty worktrees holding nothing new
+git-cleanup --discard=foo     # also drop worktree foo, whatever is in it
+git-cleanup --discard         # also drop every dirty and unmerged worktree
 ```
+
+A dirty worktree is never removed by default, which is usually right and
+occasionally annoying: a worktree holding nothing but spent churn will pin its
+branch forever, because git refuses to delete a branch that is checked out
+anywhere. The three discard flags are the ways out, in increasing bluntness.
+
+`--discard-landed` is the one to reach for first. It removes a dirty worktree
+only when nothing would be lost: every changed file is byte-identical to the
+copy upstream, and anything absent upstream matches `EPHEMERAL_PATHS`. It says
+what it found before acting.
+
+```text
+⚠ competitor-firearmdistributors — 3 change(s) already landed
+  (2 identical to main, 1 ephemeral: packages/backend/.changelog/…txt), discarding
+```
+
+`--discard=<name>` takes a worktree directory name or full path, comma-separated
+for several, and throws away whatever is in those and only those. Reach for it
+when one worktree holds junk and another holds work you care about.
+
+A bare `--discard` is the blunt one. It applies to every dirty worktree and also
+overrides the unmerged check. Read a `--dry-run` before using it.
+
+Only `--discard`, bare or named, overrides the unmerged check, because only
+those carry a decision about a specific checkout. `--discard-landed` relaxes the
+dirty check alone: its whole premise is that the work already exists upstream.
 
 Always run `--dry-run` first. Every action prints as `would run: ...` so you can
 read the exact commands before any of them execute.
@@ -104,8 +132,17 @@ The file is sourced as bash rather than parsed as key=value, so that
 `$SLUG`. That means the config runs as code, the same trust model as `.bashrc`.
 Do not point git-cleanup at a config file you did not write.
 
-Settings are `MAIN_BRANCH`, `REMOTE`, `PROTECTED_BRANCHES`, and
-`WORKTREE_PATTERNS`. The example file documents each one with its default.
+Settings are `MAIN_BRANCH`, `REMOTE`, `PROTECTED_BRANCHES`, `WORKTREE_PATTERNS`,
+`DETECT_SQUASH_MERGES`, `SQUASH_SCAN_LIMIT`, and `EPHEMERAL_PATHS`. The example
+file documents each one with its default.
+
+`EPHEMERAL_PATHS` is only consulted by `--discard-landed`. It lists files that
+may be dropped even though they do not exist upstream, defaulting to changelog
+fragment directories. Those are the motivating case: a release folds the
+fragment into `CHANGELOG.md` and deletes it, so a fragment left behind in a
+worktree is spent rather than unlanded, and without the allowance one stale
+fragment pins an otherwise redundant worktree forever. Every path it covers is
+named in the report, so the allowance is never silent.
 
 `WORKTREE_PATTERNS` is the setting worth reading before you run this. It lists
 the locations a worktree has to live in to be eligible for removal. The defaults

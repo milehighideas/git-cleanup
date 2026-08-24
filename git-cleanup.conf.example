@@ -87,3 +87,22 @@
 # decision to delete. The scan is lazy and streamed, so it costs nothing in a
 # repo with no squash-merged branches and well under a second otherwise.
 #SQUASH_SCAN_LIMIT=300
+
+
+# ── Ephemeral paths ───────────────────────────────────────────────────────────
+
+# Files --discard-landed may drop even though they do not exist upstream.
+# Ignored by every other mode.
+#
+# Changelog fragments are the motivating case: a release folds the fragment into
+# CHANGELOG.md and deletes it, so a fragment still sitting in a worktree is
+# spent rather than unlanded work. Without an allowance for these, one stale
+# fragment pins an otherwise redundant worktree forever.
+#
+# Every path covered by this list is named in the report, so the allowance is
+# never silent. Keep it narrow: an entry here is a promise that losing the file
+# costs nothing.
+#EPHEMERAL_PATHS=(
+#  ".changelog/*"   "*/.changelog/*"
+#  ".changeset/*"   "*/.changeset/*"
+#)
