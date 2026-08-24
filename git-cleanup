@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Remove the worktrees created for the time-clock work and delete branches that
+# are already merged into main, locally and on origin.
+#
+# Safety rules, in order of importance:
+#   1. `main` and the branch currently checked out are never touched.
+#   2. A branch is only deleted if git agrees it is merged into main — `git
+#      branch -d` (never -D) enforces that a second time for local branches.
+#   3. A worktree with uncommitted work is reported and skipped unless --discard.
+#   4. Only worktrees under .claude/worktrees/ are removed, plus stale
+#      registrations whose directory is already gone.
+#
+# Usage:  cleanup-worktrees-and-branches.sh [--dry-run] [--discard]
+#
+# --discard throws away uncommitted changes in a worktree. Only pass it once you
+# have looked at what those changes are. In this repo two kinds of worthless
+# dirt accumulate: agents that ran `bun run format` leave ~50 files of prettier
+# churn (collapsed blank lines, re-wrapped type unions), and the convex-gen
+# pre-commit hook rewrites packages/backend/convex/_generated/api.d.ts. Real
+# edits should be committed before running this.
+#
+# It works by deleting the directory and letting `git worktree prune` drop the
+# registration, which is the mechanism git provides for a worktree whose
+# directory has gone away.
+
+set -euo pipefail
+
+DRY_RUN=false
+DISCARD=false
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=true ;;
+    --discard) DISCARD=true ;;
+    *) echo "unknown option: $arg" >&2; exit 64 ;;
+  esac
+done
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+# Branches that must survive regardless of merge state.
+PROTECTED=("main" "master" "$CURRENT_BRANCH")
+
+BLUE=$'\033[0;34m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'; BOLD=$'\033[1m'; NC=$'\033[0m'
+say()  { echo "${BLUE}▸${NC} $*"; }
+ok()   { echo "${GREEN}✓${NC} $*"; }
+warn() { echo "${YELLOW}⚠${NC} $*"; }
+err()  { echo "${RED}✗${NC} $*" >&2; }
+head_() { echo; echo "${BOLD}$*${NC}"; }
+
+run() {
+  if $DRY_RUN; then
+    echo "    would run: $*"
+  else
+    "$@"
+  fi
+}
+
+is_protected() {
+  local branch=$1
+  for p in "${PROTECTED[@]}"; do
+    [[ "$branch" == "$p" ]] && return 0
+  done
+  return 1
+}
+
+$DRY_RUN && warn "Dry run — nothing will be deleted"
+say "Repository:      $ROOT"
+say "Current branch:  $CURRENT_BRANCH (protected)"
+
+# ── 1. Worktrees ──────────────────────────────────────────────────────────────
+head_ "Worktrees"
+
+# `git worktree list --porcelain` emits a blank-line-separated record per tree.
+# Collect the paths, skipping the main checkout (the first record).
+mapfile -t WORKTREE_PATHS < <(
+  git worktree list --porcelain | awk '/^worktree /{print substr($0, 10)}' | tail -n +2
+)
+
+removed=0; skipped=0
+for wt in "${WORKTREE_PATHS[@]}"; do
+  rel=${wt#"$ROOT"/}
+
+  if [[ ! -d "$wt" ]]; then
+    warn "$rel — directory already gone, will prune"
+    continue
+  fi
+
+  # Only ever touch worktrees we created under .claude/worktrees/.
+  if [[ "$wt" != "$ROOT/.claude/worktrees/"* ]]; then
+    warn "$rel — outside .claude/worktrees, leaving alone"
+    skipped=$((skipped + 1))
+    continue
+  fi
+
+  dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "$dirty" != "0" ]] && ! $DISCARD; then
+    err "$rel — $dirty uncommitted change(s), SKIPPING (--discard to throw away)"
+    skipped=$((skipped + 1))
+    continue
+  fi
+  [[ "$dirty" != "0" ]] && warn "$rel — discarding $dirty uncommitted change(s)"
+
+  say "removing $rel"
+  if [[ "$dirty" == "0" ]]; then
+    run git worktree remove "$wt"
+  else
+    # Directory removal + prune: git's own path for a worktree that is gone.
+    run rm -rf "$wt"
+  fi
+  removed=$((removed + 1))
+done
+
+say "pruning stale worktree registrations"
+run git worktree prune
+ok "worktrees: $removed removed, $skipped skipped"
+
+# ── 2. Local branches merged into main ────────────────────────────────────────
+head_ "Local branches merged into main"
+
+mapfile -t LOCAL_MERGED < <(
+  git branch --merged main --format='%(refname:short)'
+)
+
+deleted=0
+for branch in "${LOCAL_MERGED[@]}"; do
+  if is_protected "$branch"; then
+    say "$branch — protected, keeping"
+    continue
+  fi
+  # -d (not -D): git refuses if it is not genuinely merged. A branch still
+  # attached to a worktree also refuses — report and carry on rather than
+  # aborting the sweep partway through.
+  if run git branch -d "$branch"; then
+    deleted=$((deleted + 1))
+  else
+    warn "$branch — could not delete, left in place"
+  fi
+done
+ok "local branches deleted: $deleted"
+
+# ── 3. Remote branches merged into origin/main ────────────────────────────────
+head_ "Remote branches merged into origin/main"
+
+# `%(refname:short)` collapses refs/remotes/origin/HEAD to a bare "origin",
+# which slips past a name filter and turns into `push --delete origin` — an
+# attempt to delete the remote's default-branch pointer. lstrip=3 drops the
+# refs/remotes/origin/ prefix instead, so HEAD stays visible as "HEAD".
+mapfile -t REMOTE_MERGED < <(
+  git for-each-ref --merged origin/main --format='%(refname:lstrip=3)' refs/remotes/origin/ \
+    | grep -vE '^(main|master|HEAD)$' || true
+)
+
+pushed=0
+for branch in "${REMOTE_MERGED[@]}"; do
+  [[ -z "$branch" ]] && continue
+  if is_protected "$branch"; then
+    say "$branch — protected, keeping on origin"
+    continue
+  fi
+  say "deleting origin/$branch"
+  if run git push origin --delete "$branch"; then
+    pushed=$((pushed + 1))
+  else
+    warn "origin/$branch — could not delete"
+  fi
+done
+ok "remote branches deleted: $pushed"
+
+head_ "Done"
+$DRY_RUN && warn "Dry run — re-run without --dry-run to apply"
+exit 0
