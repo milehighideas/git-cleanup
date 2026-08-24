@@ -1,29 +1,35 @@
 #!/usr/bin/env bash
-# Remove the worktrees created for the time-clock work and delete branches that
-# are already merged into main, locally and on origin.
+# git-cleanup — remove finished worktrees and delete branches already merged
+# into the main branch, locally and on the remote. Runs against whatever
+# repository you are standing in.
 #
 # Safety rules, in order of importance:
-#   1. `main` and the branch currently checked out are never touched.
-#   2. A branch is only deleted if git agrees it is merged into main — `git
-#      branch -d` (never -D) enforces that a second time for local branches.
+#   1. The main branch and the branch currently checked out are never touched.
+#   2. A branch is only deleted if git says it is merged — `git branch -d`
+#      (never -D) enforces that a second time for local branches.
 #   3. A worktree with uncommitted work is reported and skipped unless --discard.
-#   4. Only worktrees in a project-scoped location are removed (see
-#      is_project_scoped), plus stale registrations whose directory is gone.
-#   5. A worktree whose HEAD is not already contained in main is reported and
-#      skipped unless --discard, so a checkout holding unlanded work survives.
+#   4. Only worktrees in a configured project-scoped location are removed, plus
+#      stale registrations whose directory is already gone.
+#   5. A worktree whose HEAD is not already contained in the main branch is
+#      reported and skipped unless --discard, so a checkout holding work that
+#      has not landed anywhere survives.
 #
 # Usage:  git-cleanup [--dry-run] [--discard]
 #
-# --discard throws away uncommitted changes in a worktree. Only pass it once you
-# have looked at what those changes are. In this repo two kinds of worthless
-# dirt accumulate: agents that ran `bun run format` leave ~50 files of prettier
-# churn (collapsed blank lines, re-wrapped type unions), and the convex-gen
-# pre-commit hook rewrites packages/backend/convex/_generated/api.d.ts. Real
-# edits should be committed before running this.
+# --discard throws away uncommitted changes in a worktree AND removes worktrees
+# whose branch has not landed. Only pass it once you have looked at what those
+# changes are: formatters and code generators leave churn that is safe to drop
+# (reformatted files, regenerated artifacts), but real edits should be committed
+# before running this.
 #
-# It works by deleting the directory and letting `git worktree prune` drop the
-# registration, which is the mechanism git provides for a worktree whose
-# directory has gone away.
+# Worktrees are removed by deleting the directory and letting `git worktree
+# prune` drop the registration, which is the mechanism git provides for a
+# worktree whose directory has gone away.
+#
+# Configuration is optional — the defaults are what most repos want. See
+# git-cleanup.conf.example for every knob.
+#
+# Requires bash 4+ (uses mapfile).
 
 set -euo pipefail
 
@@ -40,21 +46,50 @@ done
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
 
-# Claude Code names its per-project directories after the repo path with every
-# slash turned into a dash, so this reconstructs the slug for THIS repo.
+# Some tools name a per-project directory after the repo path with every slash
+# turned into a dash. Exposed so WORKTREE_PATTERNS can match those.
 SLUG=${ROOT//\//-}
 
+# ── Configuration ─────────────────────────────────────────────────────────────
+# Defaults first, then the user file, then the project file — so the most
+# specific wins. Config is sourced rather than parsed: WORKTREE_PATTERNS is a
+# list of globs that has to interpolate $ROOT and $SLUG, which a KEY=VALUE
+# format cannot express. Sourcing runs code, with the same trust model as
+# .bashrc — it is your own file.
+MAIN_BRANCH=main
+REMOTE=origin
+PROTECTED_BRANCHES=(main master)
+
+# Worktree locations eligible for removal. `git worktree list` only ever reports
+# worktrees of THIS repository, so these patterns are not a repo-identity check
+# — they are a second guard against removing a checkout someone still wants.
+WORKTREE_PATTERNS=(
+  "$ROOT/.claude/worktrees/*"         # agent worktrees (Claude Code)
+  "${ROOT}-worktrees/*"               # sibling <repo>-worktrees/<name>
+  "*/claude-*/$SLUG/*/scratchpad/*"   # Claude Code session scratchpad
+)
+
+CONFIG_USER="${XDG_CONFIG_HOME:-$HOME/.config}/git-cleanup/config"
+CONFIG_PROJECT="$ROOT/.git-cleanup.conf"
+LOADED_CONFIG=()
+for cfg in "$CONFIG_USER" "$CONFIG_PROJECT"; do
+  # shellcheck source=/dev/null
+  [[ -f "$cfg" ]] && { source "$cfg"; LOADED_CONFIG+=("$cfg"); }
+done
+
 # Refs that count as "this work has landed". Both are consulted because either
-# can be stale in the normal course of work: local main lags until you pull,
-# origin/main lags until you fetch. Immediately after a merge the two disagree,
-# which is exactly when you would reach for this script.
+# can be stale in the normal course of work: the local branch lags until you
+# pull, the remote-tracking ref until you fetch. Immediately after a merge the
+# two disagree, which is exactly when you would reach for this script.
 MERGE_REFS=()
-git rev-parse --verify --quiet main       >/dev/null 2>&1 && MERGE_REFS+=("main")
-git rev-parse --verify --quiet origin/main >/dev/null 2>&1 && MERGE_REFS+=("origin/main")
+git rev-parse --verify --quiet "$MAIN_BRANCH" >/dev/null 2>&1 \
+  && MERGE_REFS+=("$MAIN_BRANCH")
+git rev-parse --verify --quiet "$REMOTE/$MAIN_BRANCH" >/dev/null 2>&1 \
+  && MERGE_REFS+=("$REMOTE/$MAIN_BRANCH")
 
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 # Branches that must survive regardless of merge state.
-PROTECTED=("main" "master" "$CURRENT_BRANCH")
+PROTECTED=("${PROTECTED_BRANCHES[@]}" "$CURRENT_BRANCH")
 
 BLUE=$'\033[0;34m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'; BOLD=$'\033[1m'; NC=$'\033[0m'
 say()  { echo "${BLUE}▸${NC} $*"; }
@@ -79,25 +114,22 @@ is_protected() {
   return 1
 }
 
-# The worktree layouts this repo actually uses. `git worktree list` only ever
-# reports worktrees belonging to THIS repo, so this is not a repo-identity check
-# -- it is a second guard against blowing away a checkout someone still wants.
+# True when the worktree sits in one of the configured project-scoped locations.
+# Each entry is matched as a glob, so `*` spans path separators.
 is_project_scoped() {
-  local wt=$1
-  # Agent worktrees created by Claude Code's EnterWorktree.
-  [[ "$wt" == "$ROOT/.claude/worktrees/"* ]] && return 0
-  # Sibling convention: <repo>-worktrees/<name>, alongside the checkout.
-  [[ "$wt" == "${ROOT}-worktrees/"* ]] && return 0
-  # Claude Code session scratchpad: .../claude-<uid>/<project-slug>/<session>/scratchpad/...
-  [[ "$wt" == */claude-*/"$SLUG"/*/scratchpad/* ]] && return 0
+  local wt=$1 pattern
+  for pattern in "${WORKTREE_PATTERNS[@]}"; do
+    # shellcheck disable=SC2053  # deliberate glob match, not string equality
+    [[ "$wt" == $pattern ]] && return 0
+  done
   return 1
 }
 
-# True when the worktree's HEAD is already contained in main. Works for a branch
-# and a detached HEAD alike, since it tests the commit rather than the ref.
+# True when the worktree's HEAD is already contained in the main branch. Works
+# for a branch and a detached HEAD alike: it tests the commit, not the ref.
 #
 # Conservative by construction: a squash-merged branch is not an ancestor of
-# main, so it reads as unmerged and its worktree survives. That is the right
+# the main branch, so it reads as unmerged and its worktree survives. The right
 # direction to be wrong in for a check standing in front of `rm -rf`.
 is_merged() {
   local wt=$1 sha ref
@@ -121,10 +153,15 @@ head_label() {
 
 $DRY_RUN && warn "Dry run — nothing will be deleted"
 if [[ ${#MERGE_REFS[@]} -eq 0 ]]; then
-  warn "No main or origin/main — every worktree will read as unmerged"
+  warn "No $MAIN_BRANCH or $REMOTE/$MAIN_BRANCH — every worktree reads as unmerged"
 fi
 say "Repository:      $ROOT"
 say "Current branch:  $CURRENT_BRANCH (protected)"
+if [[ ${#LOADED_CONFIG[@]} -gt 0 ]]; then
+  say "Config:          ${LOADED_CONFIG[*]}"
+else
+  say "Config:          built-in defaults"
+fi
 
 # ── 1. Worktrees ──────────────────────────────────────────────────────────────
 head_ "Worktrees"
@@ -156,7 +193,7 @@ for wt in "${WORKTREE_PATHS[@]}"; do
   # checkout goes and the commits stay, reachable only by name.
   merged=false; is_merged "$wt" && merged=true
   if ! $merged && ! $DISCARD; then
-    err "$rel — $(head_label "$wt") not merged into main, SKIPPING (--discard to remove anyway)"
+    err "$rel — $(head_label "$wt") not merged into $MAIN_BRANCH, SKIPPING (--discard to remove anyway)"
     skipped=$((skipped + 1))
     continue
   fi
@@ -184,12 +221,19 @@ say "pruning stale worktree registrations"
 run git worktree prune
 ok "worktrees: $removed removed, $skipped skipped"
 
-# ── 2. Local branches merged into main ────────────────────────────────────────
-head_ "Local branches merged into main"
+# ── 2. Local branches merged into the main branch ─────────────────────────────
+head_ "Local branches merged into $MAIN_BRANCH"
 
-mapfile -t LOCAL_MERGED < <(
-  git branch --merged main --format='%(refname:short)'
-)
+# Absent the main branch there is nothing to measure "merged" against, and
+# `--merged <missing-ref>` is a fatal error rather than an empty list.
+LOCAL_MERGED=()
+if git rev-parse --verify --quiet "$MAIN_BRANCH" >/dev/null 2>&1; then
+  mapfile -t LOCAL_MERGED < <(
+    git branch --merged "$MAIN_BRANCH" --format='%(refname:short)'
+  )
+else
+  warn "no local $MAIN_BRANCH — skipping local branch cleanup"
+fi
 
 deleted=0
 for branch in "${LOCAL_MERGED[@]}"; do
@@ -208,30 +252,37 @@ for branch in "${LOCAL_MERGED[@]}"; do
 done
 ok "local branches deleted: $deleted"
 
-# ── 3. Remote branches merged into origin/main ────────────────────────────────
-head_ "Remote branches merged into origin/main"
+# ── 3. Remote branches merged into the remote main branch ─────────────────────
+head_ "Remote branches merged into $REMOTE/$MAIN_BRANCH"
 
-# `%(refname:short)` collapses refs/remotes/origin/HEAD to a bare "origin",
-# which slips past a name filter and turns into `push --delete origin` — an
+# `%(refname:short)` collapses refs/remotes/<remote>/HEAD to a bare "<remote>",
+# which slips past a name filter and turns into `push --delete <remote>` — an
 # attempt to delete the remote's default-branch pointer. lstrip=3 drops the
-# refs/remotes/origin/ prefix instead, so HEAD stays visible as "HEAD".
-mapfile -t REMOTE_MERGED < <(
-  git for-each-ref --merged origin/main --format='%(refname:lstrip=3)' refs/remotes/origin/ \
-    | grep -vE '^(main|master|HEAD)$' || true
-)
+# refs/remotes/<remote>/ prefix instead, so HEAD stays visible as "HEAD" and is
+# filtered by name. Protected branches are handled by is_protected below.
+REMOTE_MERGED=()
+if git rev-parse --verify --quiet "$REMOTE/$MAIN_BRANCH" >/dev/null 2>&1; then
+  mapfile -t REMOTE_MERGED < <(
+    git for-each-ref --merged "$REMOTE/$MAIN_BRANCH" \
+        --format='%(refname:lstrip=3)' "refs/remotes/$REMOTE/" \
+      | grep -vxF 'HEAD' || true
+  )
+else
+  warn "no $REMOTE/$MAIN_BRANCH — skipping remote branch cleanup"
+fi
 
 pushed=0
 for branch in "${REMOTE_MERGED[@]}"; do
   [[ -z "$branch" ]] && continue
   if is_protected "$branch"; then
-    say "$branch — protected, keeping on origin"
+    say "$branch — protected, keeping on $REMOTE"
     continue
   fi
-  say "deleting origin/$branch"
-  if run git push origin --delete "$branch"; then
+  say "deleting $REMOTE/$branch"
+  if run git push "$REMOTE" --delete "$branch"; then
     pushed=$((pushed + 1))
   else
-    warn "origin/$branch — could not delete"
+    warn "$REMOTE/$branch — could not delete"
   fi
 done
 ok "remote branches deleted: $pushed"

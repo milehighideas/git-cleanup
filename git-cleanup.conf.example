@@ -1,0 +1,68 @@
+# git-cleanup configuration
+#
+# Copy this to one of:
+#
+#   ~/.config/git-cleanup/config   applies to every repository
+#   <repo>/.git-cleanup.conf       applies to one repository, and wins
+#
+# Both are optional. With no config file at all, the values below are what
+# git-cleanup uses.
+#
+# This file is sourced as bash, not parsed as key=value. That is deliberate:
+# WORKTREE_PATTERNS is a list of globs that has to interpolate $ROOT and $SLUG,
+# which key=value cannot express. Sourcing runs whatever is in here, the same
+# trust model as .bashrc. Do not point git-cleanup at a config file you did not
+# write.
+#
+# Two variables are set before this file loads, so patterns can use them:
+#
+#   $ROOT   absolute path to the repository root
+#   $SLUG   $ROOT with every slash replaced by a dash, which is how some tools
+#           (Claude Code among them) name a per-project directory
+
+
+# ── Branch and remote ─────────────────────────────────────────────────────────
+
+# The branch that "merged" is measured against. Both the local branch and its
+# remote-tracking ref are consulted, because either can be stale: the local
+# branch lags until you pull, the remote ref until you fetch. They disagree
+# right after a merge, which is when you are most likely to run this.
+#MAIN_BRANCH=main
+
+# Remote to read merged branches from and delete them on.
+#REMOTE=origin
+
+# Never deleted, whatever their merge state. The branch you currently have
+# checked out is always added to this list.
+#PROTECTED_BRANCHES=(main master)
+
+
+# ── Worktree locations ────────────────────────────────────────────────────────
+
+# Only worktrees matching one of these globs are eligible for removal. Anything
+# else is reported and left alone.
+#
+# `git worktree list` only ever reports worktrees of the current repository, so
+# this is not a check on which repo a worktree belongs to. It is a second guard
+# against removing a checkout you still want, which matters because removal runs
+# `rm -rf` when a worktree is dirty.
+#
+# Each entry is matched as a glob, so `*` spans path separators.
+#
+#WORKTREE_PATTERNS=(
+#  "$ROOT/.claude/worktrees/*"         # agent worktrees (Claude Code)
+#  "${ROOT}-worktrees/*"               # sibling <repo>-worktrees/<name>
+#  "*/claude-*/$SLUG/*/scratchpad/*"   # Claude Code session scratchpad
+#)
+
+# Examples of other layouts:
+#
+# Worktrees in a directory beside the repo, named for the repo:
+#   WORKTREE_PATTERNS=("$(dirname "$ROOT")/worktrees/$(basename "$ROOT")/*")
+#
+# git-worktree-style bare layout, where the repo is <name>.git and checkouts
+# are siblings:
+#   WORKTREE_PATTERNS=("${ROOT%.git}/*")
+#
+# Turn worktree cleanup off entirely and use git-cleanup only for branches:
+#   WORKTREE_PATTERNS=()
